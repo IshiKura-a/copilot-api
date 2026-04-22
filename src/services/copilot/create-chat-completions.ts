@@ -24,7 +24,13 @@ export const createChatCompletions = async (
 ) => {
   if (!state.copilotToken) throw new Error("Copilot token not found")
 
-  const enableVision = payload.messages.some(
+  // Strip thinking blocks from messages to avoid invalid signature errors
+  const sanitizedPayload = {
+    ...payload,
+    messages: stripThinkingBlocks(payload.messages),
+  }
+
+  const enableVision = sanitizedPayload.messages.some(
     (x) =>
       typeof x.content !== "string"
       && x.content?.some((x) => x.type === "image_url"),
@@ -32,10 +38,10 @@ export const createChatCompletions = async (
 
   // Agent/user check for x-initiator header
   // Determine if any message is from an agent ("assistant" or "tool")
-  // Refactor `isAgentCall` logic to check only the last message in the history rather than any message. This prevents valid user messages from being incorrectly flagged as agent calls due to previous assistant history, ensuring proper credit consumption for multi-turn conversations.
+  // Refactor `isAgentCall` logic to check only the last message in the history rather than any message.
   let isAgentCall = false
-  if (payload.messages.length > 0) {
-    const lastMessage = payload.messages.at(-1)
+  if (sanitizedPayload.messages.length > 0) {
+    const lastMessage = sanitizedPayload.messages.at(-1)
     if (lastMessage) {
       isAgentCall = ["assistant", "tool"].includes(lastMessage.role)
     }
@@ -60,7 +66,7 @@ export const createChatCompletions = async (
   const response = await fetch(`${copilotBaseUrl(state)}/chat/completions`, {
     method: "POST",
     headers,
-    body: JSON.stringify(payload),
+    body: JSON.stringify(sanitizedPayload),
   })
 
   if (!response.ok) {
@@ -226,4 +232,31 @@ export interface ImagePart {
     url: string
     detail?: "low" | "high" | "auto"
   }
+}
+
+function stripThinkingBlocks(messages: Array<Message>): Array<Message> {
+  return messages.map((message) => {
+    // Strip top-level reasoning fields (reasoning_text, reasoning_opaque)
+    // These are returned by Copilot for thinking models and cause
+    // "Invalid signature in thinking block" when sent back
+    const {
+      reasoning_text: _rt,
+      reasoning_opaque: _ro,
+      ...cleanMessage
+    } = message as Message & {
+      reasoning_text?: string
+      reasoning_opaque?: string
+    }
+
+    if (!Array.isArray(cleanMessage.content)) return cleanMessage
+
+    const filtered = cleanMessage.content.filter(
+      (part) => (part as unknown as { type: string }).type !== "thinking",
+    )
+
+    return {
+      ...cleanMessage,
+      content: filtered.length > 0 ? filtered : null,
+    }
+  })
 }

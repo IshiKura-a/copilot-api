@@ -6,7 +6,13 @@ export function initProxyFromEnv(): void {
   if (typeof Bun !== "undefined") return
 
   try {
-    const direct = new Agent()
+    const agentOptions = {
+      bodyTimeout: 0,
+      headersTimeout: 120_000,
+      keepAliveTimeout: 10_000,
+    }
+
+    const direct = new Agent(agentOptions)
     const proxies = new Map<string, ProxyAgent>()
 
     // We only need a minimal dispatcher that implements `dispatch` at runtime.
@@ -34,7 +40,7 @@ export function initProxyFromEnv(): void {
           }
           let agent = proxies.get(proxyUrl)
           if (!agent) {
-            agent = new ProxyAgent(proxyUrl)
+            agent = new ProxyAgent({ uri: proxyUrl, ...agentOptions })
             proxies.set(proxyUrl, agent)
           }
           let label = proxyUrl

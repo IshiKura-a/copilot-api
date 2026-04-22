@@ -17,3 +17,4 @@ dist/
 .opencode/package-lock.json
 
 *.vsix
+dumps/
