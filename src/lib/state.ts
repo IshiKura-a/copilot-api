@@ -24,6 +24,15 @@ export interface State {
   verbose: boolean
 
   copilotApiUrl?: string
+
+  // Service health & refresh telemetry
+  startedAt: string
+  lastTokenRefreshAt?: string
+  nextTokenRefreshAt?: string
+  tokenRefreshSuccessCount: number
+  tokenRefreshFailureCount: number
+  lastTokenRefreshError?: string
+  modelsLastRefreshedAt?: string
 }
 
 export const state: State = {
@@ -33,4 +42,7 @@ export const state: State = {
   showToken: false,
   verbose: false,
   vsCodeDeviceId: randomUUID(),
+  startedAt: new Date().toISOString(),
+  tokenRefreshSuccessCount: 0,
+  tokenRefreshFailureCount: 0,
 }

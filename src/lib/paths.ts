@@ -14,17 +14,20 @@ const GITHUB_TOKEN_PATH = path.join(
   ENTERPRISE_PREFIX + "github_token",
 )
 const CONFIG_PATH = path.join(APP_DIR, "config.json")
+const TELEMETRY_LOG_PATH = path.join(APP_DIR, "telemetry.jsonl")
 
 export const PATHS = {
   APP_DIR,
   GITHUB_TOKEN_PATH,
   CONFIG_PATH,
+  TELEMETRY_LOG_PATH,
 }
 
 export async function ensurePaths(): Promise<void> {
   await fs.mkdir(path.join(PATHS.APP_DIR, AUTH_APP), { recursive: true })
   await ensureFile(PATHS.GITHUB_TOKEN_PATH)
   await ensureFile(PATHS.CONFIG_PATH)
+  await ensureFile(PATHS.TELEMETRY_LOG_PATH)
 }
 
 async function ensureFile(filePath: string): Promise<void> {

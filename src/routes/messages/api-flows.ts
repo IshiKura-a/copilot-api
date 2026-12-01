@@ -5,9 +5,15 @@ import { streamSSE } from "hono/streaming"
 
 import type { CompactType } from "~/lib/compact"
 import type { SubagentMarker } from "~/lib/subagent"
+import type { RequestTelemetryHandle } from "~/lib/telemetry"
 import type { Model } from "~/services/copilot/get-models"
 
 import { debugJson, debugJsonTail, debugLazy } from "~/lib/logger"
+import {
+  extractAnthropicUsage,
+  extractChatCompletionUsage,
+  extractResponsesUsage,
+} from "~/lib/telemetry"
 import {
   buildErrorEvent,
   createResponsesStreamState,
@@ -51,6 +57,7 @@ export interface FlowBaseOptions {
   requestId: string
   sessionId?: string
   compactType?: CompactType
+  telemetry?: RequestTelemetryHandle
 }
 
 interface ResponsesFlowOptions extends FlowBaseOptions {
@@ -67,9 +74,23 @@ export const handleWithChatCompletions = async (
   anthropicPayload: AnthropicMessagesPayload,
   options: FlowBaseOptions,
 ) => {
-  const { logger, subagentMarker, requestId, sessionId, compactType } = options
+  const {
+    logger,
+    subagentMarker,
+    requestId,
+    sessionId,
+    compactType,
+    telemetry,
+  } = options
   const openAIPayload = translateToOpenAI(anthropicPayload)
   debugJson(logger, "Translated OpenAI request payload:", openAIPayload)
+
+  telemetry?.setUpstreamApi("chat_completions")
+  const lastMsg = openAIPayload.messages.at(-1)
+  const isAgent =
+    Boolean(compactType)
+    || (lastMsg !== undefined && ["assistant", "tool"].includes(lastMsg.role))
+  telemetry?.setInitiator(isAgent ? "agent" : "user")
 
   const response = await createChatCompletions(openAIPayload, {
     subagentMarker,
@@ -80,6 +101,8 @@ export const handleWithChatCompletions = async (
 
   if (isNonStreaming(response)) {
     debugJson(logger, "Non-streaming response from Copilot:", response)
+    telemetry?.mergeUsage(extractChatCompletionUsage(response))
+    telemetry?.finish({ statusCode: 200 })
     const anthropicResponse = translateToAnthropic(response)
     debugJson(logger, "Translated Anthropic response:", anthropicResponse)
     return c.json(anthropicResponse)
@@ -95,27 +118,37 @@ export const handleWithChatCompletions = async (
       thinkingBlockOpen: false,
     }
 
-    for await (const rawEvent of response) {
-      debugJson(logger, "Copilot raw stream event:", rawEvent)
-      if (rawEvent.data === "[DONE]") {
-        break
-      }
+    try {
+      for await (const rawEvent of response) {
+        telemetry?.markFirstToken()
+        debugJson(logger, "Copilot raw stream event:", rawEvent)
+        if (rawEvent.data === "[DONE]") {
+          break
+        }
 
-      if (!rawEvent.data) {
-        continue
-      }
+        if (!rawEvent.data) {
+          continue
+        }
 
-      const chunk = JSON.parse(rawEvent.data) as ChatCompletionChunk
-      const events = translateChunkToAnthropicEvents(chunk, streamState)
+        const chunk = JSON.parse(rawEvent.data) as ChatCompletionChunk
+        telemetry?.mergeUsage(extractChatCompletionUsage(chunk))
+        const events = translateChunkToAnthropicEvents(chunk, streamState)
 
-      for (const event of events) {
-        const eventData = JSON.stringify(event)
-        debugLazy(logger, () => ["Translated Anthropic event:", eventData])
-        await stream.writeSSE({
-          event: event.type,
-          data: eventData,
-        })
+        for (const event of events) {
+          const eventData = JSON.stringify(event)
+          debugLazy(logger, () => ["Translated Anthropic event:", eventData])
+          await stream.writeSSE({
+            event: event.type,
+            data: eventData,
+          })
+        }
       }
+      telemetry?.finish({ statusCode: 200 })
+    } catch (error) {
+      telemetry?.finishWithError(error)
+      throw error
+    } finally {
+      telemetry?.finish({ statusCode: 200 })
     }
   })
 }
@@ -132,6 +165,7 @@ export const handleWithResponsesApi = async (
     requestId,
     sessionId,
     compactType,
+    telemetry,
   } = options
 
   const responsesPayload =
@@ -147,6 +181,9 @@ export const handleWithResponsesApi = async (
   debugJson(logger, "Translated Responses payload:", responsesPayload)
 
   const { vision, initiator } = getResponsesRequestOptions(responsesPayload)
+  telemetry?.setUpstreamApi("responses")
+  telemetry?.setInitiator(compactType ? "agent" : initiator)
+
   const response = await createResponses(responsesPayload, {
     vision,
     initiator,
@@ -158,9 +195,38 @@ export const handleWithResponsesApi = async (
 
   if (responsesPayload.stream && isAsyncIterable(response)) {
     logger.debug("Streaming response from Copilot (Responses API)")
-    return streamSSE(c, async (stream) => {
-      const streamState = createResponsesStreamState()
+    return forwardResponsesApiToAnthropicStream({
+      c,
+      response,
+      logger,
+      telemetry,
+    })
+  }
 
+  debugJsonTail(logger, "Non-streaming Responses result:", {
+    value: response,
+    tailLength: 400,
+  })
+  telemetry?.mergeUsage(extractResponsesUsage(response))
+  telemetry?.finish({ statusCode: 200 })
+  const anthropicResponse = translateResponsesResultToAnthropic(
+    response as ResponsesResult,
+  )
+  debugJson(logger, "Translated Anthropic response:", anthropicResponse)
+  return c.json(anthropicResponse)
+}
+
+const forwardResponsesApiToAnthropicStream = (params: {
+  c: Context
+  response: AsyncIterable<{ event?: string; data?: string }>
+  logger: ConsolaInstance
+  telemetry?: RequestTelemetryHandle
+}) => {
+  const { c, response, logger, telemetry } = params
+  return streamSSE(c, async (stream) => {
+    const streamState = createResponsesStreamState()
+
+    try {
       for await (const chunk of response) {
         const eventName = chunk.event
         if (eventName === "ping") {
@@ -169,23 +235,21 @@ export const handleWithResponsesApi = async (
         }
 
         const data = chunk.data
-        if (!data) {
-          continue
-        }
+        if (!data) continue
 
+        telemetry?.markFirstToken()
         debugLazy(logger, () => ["Responses raw stream event:", data])
 
-        const events = translateResponsesStreamEvent(
-          JSON.parse(data) as ResponseStreamEvent,
+        const parsedEvent = JSON.parse(data) as ResponseStreamEvent
+        telemetry?.mergeUsage(extractResponsesUsage(parsedEvent))
+
+        for (const event of translateResponsesStreamEvent(
+          parsedEvent,
           streamState,
-        )
-        for (const event of events) {
+        )) {
           const eventData = JSON.stringify(event)
           debugLazy(logger, () => ["Translated Anthropic event:", eventData])
-          await stream.writeSSE({
-            event: event.type,
-            data: eventData,
-          })
+          await stream.writeSSE({ event: event.type, data: eventData })
         }
 
         if (streamState.messageCompleted) {
@@ -205,19 +269,43 @@ export const handleWithResponsesApi = async (
           event: errorEvent.type,
           data: JSON.stringify(errorEvent),
         })
+        telemetry?.finish({
+          statusCode: 502,
+          errorType: "incomplete_stream",
+          errorMessage: "Responses stream ended without completion",
+        })
+      } else {
+        telemetry?.finish({ statusCode: 200 })
       }
-    })
-  }
-
-  debugJsonTail(logger, "Non-streaming Responses result:", {
-    value: response,
-    tailLength: 400,
+    } catch (error) {
+      telemetry?.finishWithError(error)
+      throw error
+    } finally {
+      telemetry?.finish({ statusCode: 200 })
+    }
   })
-  const anthropicResponse = translateResponsesResultToAnthropic(
-    response as ResponsesResult,
-  )
-  debugJson(logger, "Translated Anthropic response:", anthropicResponse)
-  return c.json(anthropicResponse)
+}
+
+const recordMessagesEventUsage = (
+  eventName: string | undefined,
+  data: string,
+  telemetry?: RequestTelemetryHandle,
+): void => {
+  if (!telemetry || eventName === "ping" || !data) return
+  telemetry.markFirstToken()
+  if (
+    eventName !== "message_start"
+    && eventName !== "message_delta"
+    && !data.includes('"usage"')
+  ) {
+    return
+  }
+  try {
+    const parsed = JSON.parse(data) as unknown
+    telemetry.mergeUsage(extractAnthropicUsage(parsed))
+  } catch {
+    // Non-JSON chunk; forward untouched
+  }
 }
 
 export const handleWithMessagesApi = async (
@@ -233,11 +321,23 @@ export const handleWithMessagesApi = async (
     requestId,
     sessionId,
     compactType,
+    telemetry,
   } = options
 
   prepareMessagesApiPayload(anthropicPayload, selectedModel)
 
   debugJson(logger, "Translated Messages payload:", anthropicPayload)
+
+  telemetry?.setUpstreamApi("messages")
+  const lastMsg = anthropicPayload.messages.at(-1)
+  let isUserInitiated = false
+  if (lastMsg?.role === "user") {
+    isUserInitiated =
+      Array.isArray(lastMsg.content) ?
+        lastMsg.content.some((block) => block.type !== "tool_result")
+      : true
+  }
+  telemetry?.setInitiator(isUserInitiated && !compactType ? "user" : "agent")
 
   const response = await createMessages(anthropicPayload, anthropicBetaHeader, {
     subagentMarker,
@@ -249,14 +349,23 @@ export const handleWithMessagesApi = async (
   if (isAsyncIterable(response)) {
     logger.debug("Streaming response from Copilot (Messages API)")
     return streamSSE(c, async (stream) => {
-      for await (const event of response) {
-        const eventName = event.event
-        const data = event.data ?? ""
-        debugLazy(logger, () => ["Messages raw stream event:", data])
-        await stream.writeSSE({
-          event: eventName,
-          data,
-        })
+      try {
+        for await (const event of response) {
+          const eventName = event.event
+          const data = event.data ?? ""
+          recordMessagesEventUsage(eventName, data, telemetry)
+          debugLazy(logger, () => ["Messages raw stream event:", data])
+          await stream.writeSSE({
+            event: eventName,
+            data,
+          })
+        }
+        telemetry?.finish({ statusCode: 200 })
+      } catch (error) {
+        telemetry?.finishWithError(error)
+        throw error
+      } finally {
+        telemetry?.finish({ statusCode: 200 })
       }
     })
   }
@@ -265,6 +374,8 @@ export const handleWithMessagesApi = async (
     value: response,
     tailLength: 400,
   })
+  telemetry?.mergeUsage(extractAnthropicUsage(response))
+  telemetry?.finish({ statusCode: 200 })
   return c.json(response)
 }
 

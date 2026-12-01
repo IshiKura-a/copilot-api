@@ -7,11 +7,13 @@ import { createAuthMiddleware } from "./lib/request-auth"
 import { traceIdMiddleware } from "./lib/trace"
 import { completionRoutes } from "./routes/chat-completions/route"
 import { embeddingRoutes } from "./routes/embeddings/route"
+import { healthRoute } from "./routes/health/route"
 import { messageRoutes } from "./routes/messages/route"
 import { modelRoutes } from "./routes/models/route"
 import { providerMessageRoutes } from "./routes/provider/messages/route"
 import { providerModelRoutes } from "./routes/provider/models/route"
 import { responsesRoutes } from "./routes/responses/route"
+import { statsRoute } from "./routes/stats/route"
 import { tokenRoute } from "./routes/token/route"
 import { usageRoute } from "./routes/usage/route"
 
@@ -23,11 +25,18 @@ server.use(cors())
 server.use(
   "*",
   createAuthMiddleware({
-    allowUnauthenticatedPaths: ["/", "/usage-viewer", "/usage-viewer/"],
+    allowUnauthenticatedPaths: [
+      "/",
+      "/health",
+      "/usage-viewer",
+      "/usage-viewer/",
+    ],
   }),
 )
 
 server.get("/", (c) => c.text("Server running"))
+server.route("/health", healthRoute)
+server.route("/stats", statsRoute)
 server.get("/usage-viewer", (c) => {
   const usageViewerFileUrl = new URL("../pages/index.html", import.meta.url)
   return c.html(readFileSync(usageViewerFileUrl, "utf8"))

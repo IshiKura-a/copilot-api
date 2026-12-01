@@ -9,6 +9,7 @@ import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { findEndpointModel } from "~/lib/models"
 import { checkRateLimit } from "~/lib/rate-limit"
 import { state } from "~/lib/state"
+import { extractRequestHeaders, telemetryStore } from "~/lib/telemetry"
 import { generateRequestIdFromPayload, getRootSessionId } from "~/lib/utils"
 
 import { type AnthropicMessagesPayload } from "./anthropic-types"
@@ -33,83 +34,101 @@ export async function handleCompletion(c: Context) {
   const anthropicPayload = await c.req.json<AnthropicMessagesPayload>()
   debugJson(logger, "Anthropic request payload:", anthropicPayload)
 
-  sanitizeIdeTools(anthropicPayload)
-
-  const subagentMarker = parseSubagentMarkerFromFirstUser(anthropicPayload)
-  if (subagentMarker) {
-    debugJson(logger, "Detected Subagent marker:", subagentMarker)
-  }
-
-  const sessionId = getRootSessionId(anthropicPayload, c)
-  logger.debug("Extracted session ID:", sessionId)
-
-  // claude code and opencode compact / auto-continue detection
-  const compactType = getCompactType(anthropicPayload)
-
-  // fix claude code 2.0.28+ warmup request consume premium request, forcing small model if no tools are used
-  // set "CLAUDE_CODE_SUBAGENT_MODEL": "you small model" also can avoid this
-  const anthropicBeta = c.req.header("anthropic-beta")
-  logger.debug("Anthropic Beta header:", anthropicBeta)
-  const noTools = !anthropicPayload.tools || anthropicPayload.tools.length === 0
-  if (anthropicBeta && noTools && compactType === 0) {
-    anthropicPayload.model = getSmallModel()
-  }
-
-  if (compactType) {
-    logger.debug("Compact request type:", compactType)
-  }
-
-  stripToolReferenceTurnBoundary(anthropicPayload)
-
-  // Merge tool_result and text blocks into tool_result to avoid consuming premium requests
-  // (caused by skill invocations, edit hooks, plan or to do reminders)
-  // e.g. {"role":"user","content":[{"type":"tool_result","content":"Launching skill: xxx"},{"type":"text","text":"xxx"}]}
-  // not only for claude, but also for opencode
-  // compact requests still run this processing, except for the final compact message itself
-  mergeToolResultForClaude(anthropicPayload, {
-    skipLastMessage: compactType === COMPACT_REQUEST,
+  const tracker = telemetryStore.beginRequest({
+    endpoint: c.req.path,
+    upstreamApi: "messages",
+    model: anthropicPayload.model,
+    stream: Boolean(anthropicPayload.stream),
+    ...extractRequestHeaders(c),
   })
 
-  const requestId = generateRequestIdFromPayload(anthropicPayload, sessionId)
-  logger.debug("Generated request ID:", requestId)
+  try {
+    sanitizeIdeTools(anthropicPayload)
 
-  if (state.manualApprove) {
-    await awaitApproval()
-  }
+    const subagentMarker = parseSubagentMarkerFromFirstUser(anthropicPayload)
+    if (subagentMarker) {
+      debugJson(logger, "Detected Subagent marker:", subagentMarker)
+    }
 
-  const selectedModel = findEndpointModel(anthropicPayload.model)
-  anthropicPayload.model = selectedModel?.id ?? anthropicPayload.model
+    const sessionId = getRootSessionId(anthropicPayload, c)
+    logger.debug("Extracted session ID:", sessionId)
 
-  if (shouldUseMessagesApi(selectedModel)) {
-    return await handleWithMessagesApi(c, anthropicPayload, {
-      anthropicBetaHeader: anthropicBeta,
+    // claude code and opencode compact / auto-continue detection
+    const compactType = getCompactType(anthropicPayload)
+
+    // fix claude code 2.0.28+ warmup request consume premium request, forcing small model if no tools are used
+    // set "CLAUDE_CODE_SUBAGENT_MODEL": "you small model" also can avoid this
+    const anthropicBeta = c.req.header("anthropic-beta")
+    logger.debug("Anthropic Beta header:", anthropicBeta)
+    const noTools =
+      !anthropicPayload.tools || anthropicPayload.tools.length === 0
+    if (anthropicBeta && noTools && compactType === 0) {
+      anthropicPayload.model = getSmallModel()
+    }
+
+    if (compactType) {
+      logger.debug("Compact request type:", compactType)
+    }
+
+    stripToolReferenceTurnBoundary(anthropicPayload)
+
+    // Merge tool_result and text blocks into tool_result to avoid consuming premium requests
+    // (caused by skill invocations, edit hooks, plan or to do reminders)
+    // e.g. {"role":"user","content":[{"type":"tool_result","content":"Launching skill: xxx"},{"type":"text","text":"xxx"}]}
+    // not only for claude, but also for opencode
+    // compact requests still run this processing, except for the final compact message itself
+    mergeToolResultForClaude(anthropicPayload, {
+      skipLastMessage: compactType === COMPACT_REQUEST,
+    })
+
+    const requestId = generateRequestIdFromPayload(anthropicPayload, sessionId)
+    logger.debug("Generated request ID:", requestId)
+
+    if (state.manualApprove) {
+      await awaitApproval()
+    }
+
+    const selectedModel = findEndpointModel(anthropicPayload.model)
+    anthropicPayload.model = selectedModel?.id ?? anthropicPayload.model
+    tracker.setModel(anthropicPayload.model)
+
+    if (shouldUseMessagesApi(selectedModel)) {
+      return await handleWithMessagesApi(c, anthropicPayload, {
+        anthropicBetaHeader: anthropicBeta,
+        subagentMarker,
+        selectedModel,
+        requestId,
+        sessionId,
+        compactType,
+        logger,
+        telemetry: tracker,
+      })
+    }
+
+    if (shouldUseResponsesApi(selectedModel)) {
+      return await handleWithResponsesApi(c, anthropicPayload, {
+        subagentMarker,
+        selectedModel,
+        requestId,
+        sessionId,
+        compactType,
+        logger,
+        telemetry: tracker,
+      })
+    }
+
+    return await handleWithChatCompletions(c, anthropicPayload, {
       subagentMarker,
-      selectedModel,
       requestId,
       sessionId,
       compactType,
       logger,
+      telemetry: tracker,
     })
+  } catch (error) {
+    tracker.finishWithError(error)
+    throw error
   }
-
-  if (shouldUseResponsesApi(selectedModel)) {
-    return await handleWithResponsesApi(c, anthropicPayload, {
-      subagentMarker,
-      selectedModel,
-      requestId,
-      sessionId,
-      compactType,
-      logger,
-    })
-  }
-
-  return await handleWithChatCompletions(c, anthropicPayload, {
-    subagentMarker,
-    requestId,
-    sessionId,
-    compactType,
-    logger,
-  })
 }
 
 const RESPONSES_ENDPOINT = "/responses"

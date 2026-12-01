@@ -8,10 +8,11 @@ import invariant from "tiny-invariant"
 
 import { mergeConfigWithDefaults } from "./lib/config"
 import { initOpencodeVersion } from "./lib/opencode"
-import { ensurePaths } from "./lib/paths"
+import { ensurePaths, PATHS } from "./lib/paths"
 import { initProxyFromEnv } from "./lib/proxy"
 import { generateEnvScript } from "./lib/shell"
 import { state } from "./lib/state"
+import { telemetryStore } from "./lib/telemetry"
 import { logUser, setupCopilotToken, setupGitHubToken } from "./lib/token"
 import {
   cacheMacMachineId,
@@ -32,6 +33,20 @@ interface RunServerOptions {
   claudeCode: boolean
   showToken: boolean
   proxyEnv: boolean
+}
+
+async function initServiceRuntime(): Promise<void> {
+  await ensurePaths()
+  const loadedTelemetryCount = telemetryStore.loadFromDisk(
+    PATHS.TELEMETRY_LOG_PATH,
+  )
+  consola.info(
+    `Loaded ${loadedTelemetryCount} historical telemetry record(s) from ${PATHS.TELEMETRY_LOG_PATH}`,
+  )
+  await cacheVSCodeVersion()
+  cacheMacMachineId()
+  cacheVsCodeSessionId()
+  await cacheVsCodeDeviceId()
 }
 
 export async function runServer(options: RunServerOptions): Promise<void> {
@@ -63,11 +78,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   state.rateLimitWait = options.rateLimitWait
   state.showToken = options.showToken
 
-  await ensurePaths()
-  await cacheVSCodeVersion()
-  cacheMacMachineId()
-  cacheVsCodeSessionId()
-  await cacheVsCodeDeviceId()
+  await initServiceRuntime()
 
   if (options.githubToken) {
     state.githubToken = options.githubToken

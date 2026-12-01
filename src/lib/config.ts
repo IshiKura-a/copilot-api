@@ -3,6 +3,13 @@ import fs from "node:fs"
 
 import { PATHS } from "./paths"
 
+export interface ModelPricing {
+  inputPer1M: number
+  cachedInputPer1M?: number
+  cacheCreationPer1M?: number
+  outputPer1M: number
+}
+
 export interface AppConfig {
   auth?: {
     apiKeys?: Array<string>
@@ -15,6 +22,7 @@ export interface AppConfig {
     string,
     "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
   >
+  modelPricing?: Record<string, ModelPricing>
   useFunctionApplyPatch?: boolean
   useMessagesApi?: boolean
   anthropicApiKey?: string
@@ -329,4 +337,9 @@ export function isResponsesApiWebSearchEnabled(): boolean {
 export function getClaudeTokenMultiplier(): number {
   const config = getConfig()
   return config.claudeTokenMultiplier ?? 1.15
+}
+
+export function getModelPricing(model: string): ModelPricing | undefined {
+  const config = getConfig()
+  return config.modelPricing?.[model]
 }

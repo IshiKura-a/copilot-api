@@ -54,7 +54,23 @@ interface ModelCapabilities {
   type: string
 }
 
+export interface ModelBillingPromo {
+  discount_percent?: number
+  ends_at?: string
+  id?: string
+  message?: string
+  show_banner?: boolean
+}
+
+export interface ModelBilling {
+  is_premium?: boolean
+  multiplier?: number
+  promo?: ModelBillingPromo
+  restricted_to?: Array<string>
+}
+
 export interface Model {
+  billing?: ModelBilling
   capabilities: ModelCapabilities
   id: string
   model_picker_enabled: boolean

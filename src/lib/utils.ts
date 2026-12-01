@@ -29,6 +29,7 @@ export async function cacheModels(): Promise<void> {
         model.model_picker_enabled || model.capabilities.type === "embeddings",
     ),
   }
+  state.modelsLastRefreshedAt = new Date().toISOString()
 }
 
 export const cacheVSCodeVersion = async () => {

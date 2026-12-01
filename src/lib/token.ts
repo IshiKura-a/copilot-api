@@ -46,6 +46,12 @@ export const setupCopilotToken = async () => {
 
   const { token, refresh_in } = await getCopilotToken()
   state.copilotToken = token
+  state.lastTokenRefreshAt = new Date().toISOString()
+  state.nextTokenRefreshAt = new Date(
+    getRefreshDeadlineMs(refresh_in),
+  ).toISOString()
+  state.tokenRefreshSuccessCount += 1
+  state.lastTokenRefreshError = undefined
 
   // Display the Copilot token to the screen
   consola.debug("GitHub Copilot Token fetched successfully!")
@@ -107,6 +113,10 @@ const runCopilotRefreshLoop = async (
       const { token, refresh_in } = await getCopilotToken()
       state.copilotToken = token
       refreshAtMs = getRefreshDeadlineMs(refresh_in)
+      state.lastTokenRefreshAt = new Date().toISOString()
+      state.nextTokenRefreshAt = new Date(refreshAtMs).toISOString()
+      state.tokenRefreshSuccessCount += 1
+      state.lastTokenRefreshError = undefined
       consola.debug("Copilot token refreshed")
       if (state.showToken) {
         consola.info("Refreshed Copilot token:", token)
@@ -114,6 +124,10 @@ const runCopilotRefreshLoop = async (
     } catch (error) {
       consola.error("Failed to refresh Copilot token:", error)
       refreshAtMs = Date.now() + RETRY_REFRESH_DELAY_MS
+      state.tokenRefreshFailureCount += 1
+      state.lastTokenRefreshError =
+        error instanceof Error ? error.message : String(error)
+      state.nextTokenRefreshAt = new Date(refreshAtMs).toISOString()
       consola.warn(
         `Retrying Copilot token refresh in ${RETRY_REFRESH_DELAY_MS / 1000}s`,
       )
